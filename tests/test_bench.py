@@ -281,3 +281,28 @@ def test_replay_sends_at_the_arrival_times_and_measures_the_stream(tmp_path) -> 
     assert result["completed"] == 2 and result["failed"] == 1
     outcome = bench.request_outcomes(result, 600, 100)
     assert outcome["offered"] == 3 and outcome["ok"] == 2
+
+
+def test_live_publish_summary_reports_publish_time_and_attempts(monkeypatch):
+    """BENCH_START=ready: the publish is read from the service after the workloads."""
+    import time
+
+    now = time.time()
+    responses = {
+        "/canatune/tiers": {"table": {"published_at": now - 100.0}},
+        "/canatune/state": {"canary": {"history": [
+            {"outcome": "aborted"}, {"outcome": "aborted"}, {"outcome": "published"}]}},
+    }
+    monkeypatch.setattr(bench.smoke, "fetch", lambda client, base, path: responses[path])
+    started_mono = time.monotonic() - 1000.0  # the service started 1000 s ago
+    out = bench.live_publish_summary(None, "http://proxy", started_mono, now - 900.0)
+    assert out["published"] is True
+    assert out["published_s"] == pytest.approx(900.0, abs=1.0)
+    assert out["published_after_workload_start_s"] == pytest.approx(800.0, abs=1.0)
+    assert out["canary_outcomes"] == {"aborted": 2, "published": 1}
+
+
+def test_live_publish_summary_without_a_table(monkeypatch):
+    monkeypatch.setattr(bench.smoke, "fetch", lambda client, base, path: None)
+    out = bench.live_publish_summary(None, "http://proxy", 0.0, 0.0)
+    assert out == {"published": False, "canary_outcomes": {}}

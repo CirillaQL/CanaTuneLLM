@@ -107,11 +107,15 @@ def model_name(client: httpx.Client, endpoints: dict) -> str:
     return response.json()["data"][0]["id"]
 
 
-def warm_pairs(client: httpx.Client, config: dict, endpoints: dict, model: str) -> None:
+def warm_pairs(
+    client: httpx.Client, config: dict, endpoints: dict, model: str, include_canary: bool = True
+) -> None:
     """Three short requests per pair straight to vLLM: the first KV transfer of a
-    pair sets up the connection and would otherwise land in the first phase."""
+    pair sets up the connection and would otherwise land in the first phase.
+    include_canary=False leaves the Canary pair alone (it may be calibrating)."""
     routing = config["routing"]
-    pairs = [tuple(routing["canary_pair"])] + [tuple(p) for p in routing["production_pairs"]]
+    canary = [tuple(routing["canary_pair"])] if include_canary else []
+    pairs = canary + [tuple(p) for p in routing["production_pairs"]]
     for prefill_name, decode_name in dict.fromkeys(pairs):
         prefill, decode = endpoints[prefill_name], endpoints[decode_name]
         for i in range(3):

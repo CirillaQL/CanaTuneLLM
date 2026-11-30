@@ -35,6 +35,12 @@ Environment: everything `canatune.controller.process_controller` needs, plus
   BENCH_STAGE_TIMEOUT_S  a stage taking longer is stopped and ends the run
                      (default: 3 x BENCH_STAGE_S + 600)
   BENCH_DEADLINE_S   cantune: seconds to wait for the publish (default 3000)
+  BENCH_START        cantune: "publish" (default) starts the workloads once the Canary has
+                     published; "ready" starts them as soon as the service is ready, so
+                     the production groups (at MAX, admitting everything) serve while the
+                     Canary's cold-start calibration runs, and switch to the published
+                     clocks and routing whenever it publishes. The warm-up then skips the
+                     Canary pair. bench_run.json records whether and when it published.
   BENCH_WORKLOADS    JSON list of workloads run in turn, each {"name", "dataset", and
                      optionally "dataset_name", "rates", "output_len", "ignore_eos"},
                      the rest from the variables above; stages are named <name>_r<i>_..
@@ -612,12 +618,38 @@ def summarize(
     return result
 
 
+def live_publish_summary(
+    client: httpx.Client, base: str, started_mono: float, workloads_wall: float
+) -> dict[str, Any]:
+    """BENCH_START=ready: whether the cold-start calibration published while the workloads
+    ran, when (seconds after the service start and after the first workload), and the
+    outcomes of every Canary attempt (an aborted attempt is retried once production is calm)."""
+    tiers = smoke.fetch(client, base, "/canatune/tiers") or {}
+    state = smoke.fetch(client, base, "/canatune/state") or {}
+    table = tiers.get("table") if isinstance(tiers, dict) else None
+    history = ((state.get("canary") or {}).get("history") or []) if isinstance(state, dict) else []
+    started_wall = time.time() - (time.monotonic() - started_mono)
+    published_at = table.get("published_at") if isinstance(table, dict) else None
+    out: dict[str, Any] = {
+        "published": table is not None,
+        "canary_outcomes": dict(Counter(str(h.get("outcome")) for h in history)),
+    }
+    if published_at is not None:
+        out["published_s"] = round(published_at - started_wall, 1)
+        out["published_after_workload_start_s"] = round(published_at - workloads_wall, 1)
+    return out
+
+
 def main() -> int:
     out = Path(os.environ["BENCH_OUT"])
     out.mkdir(parents=True, exist_ok=True)
     mode = os.environ.get("BENCH_MODE", "cantune")
     if mode not in ("cantune", "static", "baseline"):
         raise SystemExit("BENCH_MODE must be cantune, static or baseline")
+    start_on = os.environ.get("BENCH_START", "publish")
+    if start_on not in ("publish", "ready"):
+        raise SystemExit("BENCH_START must be publish or ready")
+    live = mode == "cantune" and start_on == "ready"
     settings = BenchSettings.from_env(os.environ)
     config = load_config(os.environ["CANATUNE_CONFIG"])
     policy = config["routing"]["policy"]
@@ -661,7 +693,10 @@ def main() -> int:
                 status = failed
                 return status
             summary["ready_s"] = round(time.monotonic() - started, 1)
-            if mode == "cantune":
+            summary["start"] = "ready" if live else "publish"
+            if live:
+                log("BENCH_START=ready: workloads start now, the Canary calibrates meanwhile")
+            elif mode == "cantune":
                 deadline = float(os.environ.get("BENCH_DEADLINE_S", "3000"))
                 failed, table = smoke.wait_publish(client, base, controller, deadline)
                 if failed is not None:
@@ -680,7 +715,8 @@ def main() -> int:
                 summary["clocks_at_start"] = smoke.reset_clocks(client, agents)
             endpoints = parse_endpoints(config)
             model = smoke.model_name(client, endpoints)
-            smoke.warm_pairs(client, config, endpoints, model)
+            smoke.warm_pairs(client, config, endpoints, model, include_canary=not live)
+            workloads_started = time.time()
 
             status = 6
             stages, finished = asyncio.run(
@@ -701,6 +737,8 @@ def main() -> int:
                     f"energy_j={s['energy_j']} J/tok={s.get('j_per_output_token')} "
                     f"modes={s['modes']}"
                 )
+            if live:
+                summary.update(live_publish_summary(client, base, started, workloads_started))
             smoke.save_service_state(client, base, out, config)
             if all(code == 0 for *_, code in stages) and len(stages) == len(settings.stages()):
                 status = 0
