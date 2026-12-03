@@ -185,13 +185,21 @@ class PairSelector:
         return pair
 
     async def choose(self, canary: bool) -> tuple[Endpoint, Endpoint]:
+        prefill, decode, _ = await self.choose_counted(canary)
+        return prefill, decode
+
+    async def choose_counted(self, canary: bool) -> tuple[Endpoint, Endpoint, int | None]:
+        """choose() plus the chosen pair's in-flight count just before this request
+        (the count pack compares with pack_cap); None for the Canary pair."""
+        before: int | None = None
         if canary:
             pair = self.canary_pair
         else:
             async with self._lock:
                 pair = self._next()
+                before = self.in_flight[pair]
                 self.in_flight[pair] += 1
-        return self.endpoints[pair[0]], self.endpoints[pair[1]]
+        return self.endpoints[pair[0]], self.endpoints[pair[1]], before
 
     def release(self, prefill: Endpoint, decode: Endpoint) -> None:
         """End of a production request chosen by choose() (any outcome)."""
@@ -493,6 +501,8 @@ def create_proxy_router(
         """One request of `kind` (completions or chat): P with max_tokens 1, then the
         same body to D, whose response is returned (streamed or not)."""
         arrived = time.monotonic()
+        arrived_wall = time.time()
+        in_flight_before: int | None = None
         # Stage boundaries (monotonic) for the per-request TTFT breakdown (E0).
         stamps: dict[str, float] = {}
         try:
@@ -535,7 +545,9 @@ def create_proxy_router(
             decode = selector.endpoints[ticket.dgroup.decode]
         else:
             # Explicit Canary probes bypass admission: they are experiments.
-            prefill, decode = await selector.choose(canary=route == "canary")
+            prefill, decode, in_flight_before = await selector.choose_counted(
+                canary=route == "canary"
+            )
         try:
             transport_id = pd_transport_id(request.headers.get("X-Request-Id"), prefill, decode)
         except ValueError as error:
@@ -577,6 +589,8 @@ def create_proxy_router(
                         "event": "request",
                         "route": route,
                         "baseline_choice": selector.choice,
+                        "arrived_wall": arrived_wall,
+                        "in_flight_at_dispatch": in_flight_before,
                         "prefill": prefill.name,
                         "decode": decode.name,
                         "prompt_tokens": tokens,

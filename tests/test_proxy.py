@@ -735,8 +735,23 @@ def test_pack_requires_cap_and_valid_choice() -> None:
     assert _selector("round_robin").pack_cap is None
 
 
-def test_baseline_release_after_each_request() -> None:
-    """The proxy releases the in-flight count when a baseline request ends."""
+def test_choose_counted_reports_in_flight_before_the_request() -> None:
+    sel = _selector("pack", cap=2)
+
+    async def run():
+        got = [await sel.choose_counted(canary=False) for _ in range(5)]
+        assert [(p.name, n) for p, _, n in got] == [
+            ("P0", 0), ("P0", 1), ("P1", 0), ("P1", 1), ("P2", 0)]
+        _, _, n = await sel.choose_counted(canary=True)
+        assert n is None  # the Canary pair is not counted
+
+    asyncio.run(run())
+
+
+def test_baseline_release_after_each_request(tmp_path, monkeypatch) -> None:
+    """The proxy releases the in-flight count when a baseline request ends, and logs the
+    count each request was dispatched at (offline cap estimation, R1)."""
+    monkeypatch.setenv("CANATUNE_RECORD_DIR", str(tmp_path))
 
     def handler(request):
         if request.url.port in (8100, 8101, 8102, 8103):
@@ -767,3 +782,7 @@ def test_baseline_release_after_each_request() -> None:
             assert health["baseline_choice"] == "pack" and health["pack_cap"] == 1
 
     asyncio.run(run())
+    records = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
+    assert len(records) == 3
+    assert all(r["in_flight_at_dispatch"] == 0 for r in records)  # sequential requests
+    assert all(r["arrived_wall"] <= r["wall_time"] for r in records)
