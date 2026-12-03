@@ -119,7 +119,18 @@ def parse_endpoints(config: Mapping[str, Any]) -> dict[str, Endpoint]:
 
 
 class PairSelector:
-    """Round robin over configured production pairs; canary is explicit."""
+    """Baseline choice over the configured production pairs; canary is explicit.
+
+    `routing.baseline_choice` (only without a CanaTune runtime):
+      round_robin   pairs in turn (the default system)
+      least_loaded  the pair with the fewest requests in flight at this proxy, ties in turn
+      pack          the first pair in the configured order with fewer than
+                    `routing.pack_cap` requests in flight; least_loaded once all are at
+                    the cap (no request is refused). A hand-set occupancy cap, as an
+                    operator would configure without measuring the boundary.
+    In-flight counts start at choose() and end at release() (any outcome)."""
+
+    CHOICES = ("round_robin", "least_loaded", "pack")
 
     def __init__(self, config: Mapping[str, Any]) -> None:
         routing = _mapping(config.get("routing"), "routing")
@@ -131,6 +142,15 @@ class PairSelector:
         self.production_pairs = tuple(self._pair(value) for value in raw_pairs)
         if len(set(self.production_pairs)) != len(self.production_pairs):
             raise ProxyConfigError("production pairs must be unique")
+        self.choice = routing.get("baseline_choice", "round_robin") or "round_robin"
+        if self.choice not in self.CHOICES:
+            raise ProxyConfigError(f"routing.baseline_choice must be one of {self.CHOICES}")
+        cap = routing.get("pack_cap")
+        if self.choice == "pack":
+            if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+                raise ProxyConfigError("routing.pack_cap must be a positive integer for pack")
+        self.pack_cap = cap if self.choice == "pack" else None
+        self.in_flight = {pair: 0 for pair in self.production_pairs}
         self._index = 0
         self._lock = asyncio.Lock()
 
@@ -144,14 +164,40 @@ class PairSelector:
             raise ProxyConfigError(f"invalid endpoint roles in pair {value!r}")
         return prefill, decode
 
+    def _least_loaded(self) -> tuple[str, str]:
+        n = len(self.production_pairs)
+        order = [self.production_pairs[(self._index + k) % n] for k in range(n)]
+        pair = min(order, key=lambda p: self.in_flight[p])  # first minimum: ties in turn
+        self._index = (self.production_pairs.index(pair) + 1) % n
+        return pair
+
+    def _next(self) -> tuple[str, str]:
+        if self.choice == "least_loaded":
+            return self._least_loaded()
+        if self.choice == "pack":
+            assert self.pack_cap is not None
+            for pair in self.production_pairs:
+                if self.in_flight[pair] < self.pack_cap:
+                    return pair
+            return self._least_loaded()
+        pair = self.production_pairs[self._index % len(self.production_pairs)]
+        self._index += 1
+        return pair
+
     async def choose(self, canary: bool) -> tuple[Endpoint, Endpoint]:
         if canary:
             pair = self.canary_pair
         else:
             async with self._lock:
-                pair = self.production_pairs[self._index % len(self.production_pairs)]
-                self._index += 1
+                pair = self._next()
+                self.in_flight[pair] += 1
         return self.endpoints[pair[0]], self.endpoints[pair[1]]
+
+    def release(self, prefill: Endpoint, decode: Endpoint) -> None:
+        """End of a production request chosen by choose() (any outcome)."""
+        pair = (prefill.name, decode.name)
+        if pair in self.in_flight and self.in_flight[pair] > 0:
+            self.in_flight[pair] -= 1
 
 
 def pd_transport_id(value: str | None, prefill: Endpoint, decode: Endpoint) -> str:
@@ -438,6 +484,8 @@ def create_proxy_router(
         return {
             "status": "ok",
             "policy": "cantune" if runtime is not None else "round_robin",
+            "baseline_choice": None if runtime is not None else selector.choice,
+            "pack_cap": None if runtime is not None else selector.pack_cap,
             "production_pairs": selector.production_pairs,
         }
 
@@ -495,6 +543,8 @@ def create_proxy_router(
                 runtime.router.finish(
                     ticket, status="bad_request", ttft_ms=None, tpot_ms=None, output_tokens=0
                 )
+            elif route == "production":
+                selector.release(prefill, decode)
             return JSONResponse({"error": str(error)}, status_code=400)
 
         finished = False
@@ -520,10 +570,13 @@ def create_proxy_router(
                     timing=timing,
                 )
             else:
+                if route == "production":
+                    selector.release(prefill, decode)
                 baseline_log.write(
                     {
                         "event": "request",
                         "route": route,
+                        "baseline_choice": selector.choice,
                         "prefill": prefill.name,
                         "decode": decode.name,
                         "prompt_tokens": tokens,

@@ -39,6 +39,9 @@ Environment: everything `canatune.controller.process_controller` needs, plus
                      optionally "dataset_name", "rates", "output_len", "ignore_eos"},
                      the rest from the variables above; stages are named <name>_r<i>_..
                      and a failed stage skips the rest of its workload only
+  BENCH_LOCK_CLOCKS  baseline only: "<P MHz>/<D MHz>", every P / D GPU locked at these
+                     clocks through the node agents for the whole run (static-clock
+                     baselines, R1); unset: clocks left to the driver
   BENCH_SCORE_SLOS   more SLOs to score every stage against, "ttft:tpot,..." in ms
                      (by_slo in the summary; e.g. one baseline run for several SLOs)
 
@@ -678,6 +681,12 @@ def main() -> int:
                 summary["reached_h"] = smoke.wait_h(client, base, table)
             else:
                 summary["clocks_at_start"] = smoke.reset_clocks(client, agents)
+                lock = os.environ.get("BENCH_LOCK_CLOCKS", "").strip()
+                if lock:  # static-clock baseline: "<P MHz>/<D MHz>" on every P / D GPU
+                    p_mhz, d_mhz = (int(x) for x in lock.split("/"))
+                    summary["locked_clocks"] = {"prefill_mhz": p_mhz, "decode_mhz": d_mhz}
+                    summary["clocks_after_lock"] = smoke.lock_role_clocks(
+                        client, config, p_mhz, d_mhz)
             endpoints = parse_endpoints(config)
             model = smoke.model_name(client, endpoints)
             smoke.warm_pairs(client, config, endpoints, model)

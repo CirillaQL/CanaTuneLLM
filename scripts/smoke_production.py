@@ -100,6 +100,34 @@ def reset_clocks(client: httpx.Client, agents: list[str]) -> list[dict]:
     return readings
 
 
+def lock_role_clocks(client: httpx.Client, config: dict, prefill_mhz: int,
+                     decode_mhz: int) -> list[dict]:
+    """Lock every P GPU at prefill_mhz and every D GPU at decode_mhz through the node
+    agents (static-clock baselines, R1); -> readings after the lock. The agents reset
+    the clocks at their shutdown."""
+    clock = config.get("clock_control") or {}
+    if not clock.get("enabled"):
+        raise SystemExit("BENCH_LOCK_CLOCKS needs clock_control.enabled")
+    raw_port = clock.get("agent_port", 9300)
+    readings = []
+    for role, env, mhz in (("prefill", "CANATUNE_PREFILL_HOST", prefill_mhz),
+                           ("decode", "CANATUNE_DECODE_HOST", decode_mhz)):
+        port = int(raw_port[role] if isinstance(raw_port, dict) else raw_port)
+        agent = f"http://{os.environ[env]}:{port}"
+        for gpu in client.get(f"{agent}/gpus", timeout=10).json():
+            r = client.post(f"{agent}/gpus/{gpu['index']}/lock", json={"mhz": mhz}, timeout=30)
+            r.raise_for_status()
+            body = r.json()
+            if body.get("error"):
+                raise SystemExit(f"lock {role} gpu {gpu['index']} at {mhz} failed: {body}")
+        time.sleep(3)
+        for gpu in client.get(f"{agent}/gpus", timeout=10).json():
+            readings.append({"role": role, "agent": agent, "index": gpu["index"],
+                             "target_mhz": mhz, "sm_mhz": gpu.get("sm_mhz")})
+    log(f"clocks locked: {readings}")
+    return readings
+
+
 def model_name(client: httpx.Client, endpoints: dict) -> str:
     prefill = next(e for e in endpoints.values() if e.role == "prefill")
     response = client.get(f"http://{prefill.http_host}:{prefill.http_port}/v1/models", timeout=10)

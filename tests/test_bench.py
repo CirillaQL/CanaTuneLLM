@@ -281,3 +281,31 @@ def test_replay_sends_at_the_arrival_times_and_measures_the_stream(tmp_path) -> 
     assert result["completed"] == 2 and result["failed"] == 1
     outcome = bench.request_outcomes(result, 600, 100)
     assert outcome["offered"] == 3 and outcome["ok"] == 2
+
+
+def test_lock_role_clocks_locks_p_and_d_at_their_clocks(monkeypatch) -> None:
+    import httpx
+    import smoke_production as smoke
+
+    monkeypatch.setenv("CANATUNE_PREFILL_HOST", "10.0.0.1")
+    monkeypatch.setenv("CANATUNE_DECODE_HOST", "10.0.0.2")
+    monkeypatch.setattr(smoke.time, "sleep", lambda s: None)
+    clocks = {}
+
+    def handler(request):
+        host = request.url.host
+        if request.method == "GET":
+            return httpx.Response(200, json=[
+                {"index": i, "sm_mhz": clocks.get((host, i), 1500)} for i in (0, 1)])
+        index = int(request.url.path.split("/")[2])
+        mhz = json.loads(request.content)["mhz"]
+        clocks[(host, index)] = mhz
+        return httpx.Response(200, json={"ok": True, "gpu": index, "target_mhz": mhz,
+                                         "sm_mhz": mhz, "error": None})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    config = {"clock_control": {"enabled": True, "agent_port": 9301}}
+    readings = smoke.lock_role_clocks(client, config, 1080, 1170)
+    assert {(r["role"], r["sm_mhz"]) for r in readings} == {("prefill", 1080), ("decode", 1170)}
+    assert clocks == {("10.0.0.1", 0): 1080, ("10.0.0.1", 1): 1080,
+                      ("10.0.0.2", 0): 1170, ("10.0.0.2", 1): 1170}

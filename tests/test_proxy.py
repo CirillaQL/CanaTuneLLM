@@ -682,3 +682,88 @@ def test_an_error_event_in_the_decode_stream_is_a_decode_error() -> None:
         await asyncio.gather(*runtime.tasks, return_exceptions=True)
 
     asyncio.run(run())
+
+
+def _selector(choice, cap=None):
+    from canatune.proxy.proxy import PairSelector
+
+    config = load_config()
+    config["routing"]["production_pairs"] = [["P0", "D0"], ["P1", "D1"], ["P2", "D2"], ["P3", "D3"]]
+    config["routing"]["baseline_choice"] = choice
+    config["routing"]["pack_cap"] = cap
+    return PairSelector(config)
+
+
+def test_pack_fills_in_order_then_least_loaded() -> None:
+    sel = _selector("pack", cap=2)
+
+    async def run():
+        got = [(await sel.choose(canary=False))[0].name for _ in range(9)]
+        assert got[:8] == ["P0", "P0", "P1", "P1", "P2", "P2", "P3", "P3"]
+        assert got[8] in ("P0", "P1", "P2", "P3")  # all at the cap: least loaded
+        p, d = sel.endpoints["P1"], sel.endpoints["D1"]
+        sel.release(p, d)
+        sel.release(p, d)
+        sel.release(sel.endpoints["P0"], sel.endpoints["D0"])
+        sel.release(sel.endpoints["P0"], sel.endpoints["D0"])
+        assert sel.in_flight[("P0", "D0")] <= 1
+        nxt = (await sel.choose(canary=False))[0].name
+        assert nxt == "P0"  # first pair in order below the cap again
+
+    asyncio.run(run())
+
+
+def test_least_loaded_balances_and_rotates_ties() -> None:
+    sel = _selector("least_loaded")
+
+    async def run():
+        got = [(await sel.choose(canary=False))[0].name for _ in range(4)]
+        assert sorted(got) == ["P0", "P1", "P2", "P3"]
+        sel.release(sel.endpoints["P2"], sel.endpoints["D2"])
+        assert (await sel.choose(canary=False))[0].name == "P2"
+
+    asyncio.run(run())
+
+
+def test_pack_requires_cap_and_valid_choice() -> None:
+    from canatune.proxy.proxy import ProxyConfigError
+
+    with pytest.raises(ProxyConfigError):
+        _selector("pack", cap=None)
+    with pytest.raises(ProxyConfigError):
+        _selector("bogus")
+    assert _selector("round_robin").pack_cap is None
+
+
+def test_baseline_release_after_each_request() -> None:
+    """The proxy releases the in-flight count when a baseline request ends."""
+
+    def handler(request):
+        if request.url.port in (8100, 8101, 8102, 8103):
+            return httpx.Response(200, json={"choices": []})
+        return httpx.Response(200, json={"choices": [{"text": "done"}]})
+
+    config = load_config()
+    config["kv_transfer"]["connector"] = "P2pNcclConnector"
+    config["topology"]["prefill_nodegroup"]["node"] = "127.0.0.1"
+    config["topology"]["decode_nodegroup"]["node"] = "127.0.0.2"
+    config["routing"]["production_pairs"] = [["P0", "D0"], ["P1", "D1"], ["P2", "D2"], ["P3", "D3"]]
+    config["routing"]["baseline_choice"] = "pack"
+    config["routing"]["pack_cap"] = 1
+    transport = httpx.MockTransport(handler)
+    app = create_app(config, client_factory=lambda: httpx.AsyncClient(transport=transport))
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://proxy"
+        ) as client:
+            for _ in range(3):  # sequential: each request ends before the next, so P0 every time
+                r = await client.post(
+                    "/v1/completions", json={"model": "m", "prompt": "hi", "max_tokens": 4}
+                )
+                assert r.status_code == 200
+                assert r.headers["X-CanaTune-Prefill-Endpoint"] == "P0"
+            health = (await client.get("/health")).json()
+            assert health["baseline_choice"] == "pack" and health["pack_cap"] == 1
+
+    asyncio.run(run())

@@ -110,6 +110,11 @@ routing:
     - [P2, D2]
     - [P3, D3]
   allow_production_cross_pairs: false
+  # Baseline only (policy round_robin, no runtime): round_robin | least_loaded | pack.
+  # pack: first pair in the order above with < pack_cap requests in flight at the proxy,
+  # least_loaded once all are full (R1 baselines; the cap is set by hand, not measured).
+  baseline_choice: round_robin
+  pack_cap: null
 
 # Per-request admission (design v2 section 5.2).
 router:
