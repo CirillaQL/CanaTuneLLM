@@ -567,6 +567,20 @@ class TierController:
                 if group.routable:
                     active.append(group)
 
+    async def force_full_effort(self, reason: str = "api_interrupt") -> bool:
+        """Enter full effort on request (experiments), exactly as production pressure
+        does: every group at MAX, baseline routing if configured, a running Canary
+        experiment aborted and its group reclaimed at MAX after the drain check. Exit
+        follows the usual rules (no pressure for t_down_s, full_effort_min_s, offered
+        rate below exit_rate_fraction of the rate at entry). -> False outside best-effort
+        mode, which has no full effort."""
+        if self.router.settings.overload != "best_effort":
+            return False
+        async with self._control_lock:
+            self._pressure_at = self._clock()  # what the pressure signal records
+            await self._enter_full_effort(reason)
+        return True
+
     async def _enter_full_effort(self, reason: str) -> None:
         self._mode("full_effort", reason)
         self._redirected_at = None

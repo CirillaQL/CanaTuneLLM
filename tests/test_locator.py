@@ -671,3 +671,52 @@ def test_length_model_without_d_telemetry_falls_back_to_the_count_model() -> Non
         TierLocator(NoTelemetry(seed=7), settings()).locate(PROMPT, [128, 512, 1024, 2048])
     )
     assert table.decode_length is None and table.decode_max_running > 0
+
+
+def test_api_full_effort_takes_the_pressure_path_during_an_experiment():
+    """force_full_effort (POST /canatune/canary full_effort) ends like the natural entry:
+    experiment aborted, Canary reclaimed only after its drain check, all groups at MAX,
+    baseline routing, no new experiment while full effort lasts."""
+    groups, _, router, controller, scheduler = build(SurrogateBackend(seed=6))
+    router.settings = dataclasses.replace(router.settings, overload="best_effort")
+    events = []
+    write = controller.log.write
+    controller.log.write = lambda record: (events.append(record), write(record))
+
+    async def run():
+        drained = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def quiesce():
+            entered.set()
+            await drained.wait()
+
+        scheduler.locator.backend.quiesce = quiesce
+        await controller.start()
+        await scheduler.step()  # the cold calibration's task starts here
+        await asyncio.sleep(0)
+        assert scheduler.running and groups[0].state is GroupState.EXPLORING
+        forcing = asyncio.create_task(controller.force_full_effort("api_interrupt"))
+        await entered.wait()
+        assert groups[0].state is GroupState.EXPLORING and not groups[0].routable
+        assert all(g.tier is Tier.MAX and g.routable for g in groups if not g.canary)
+        assert router.full_effort and scheduler.may_start() == (False, "full_effort")
+        drained.set()
+        assert await forcing is True
+        await asyncio.gather(scheduler.task, return_exceptions=True)
+        assert all(g.routable and g.tier is Tier.MAX for g in groups)
+        assert router.baseline_mode == (controller.settings.full_effort_routing == "baseline")
+        assert scheduler.history[-1]["outcome"] == "aborted"
+
+    asyncio.run(run())
+    assert {"event": "canary_abort", "reason": "api_interrupt"} in [
+        {k: e.get(k) for k in ("event", "reason")} for e in events
+    ]
+    assert any(e.get("event") == "control_mode" and e.get("mode") == "full_effort"
+               and e.get("reason") == "api_interrupt" for e in events)
+
+
+def test_api_full_effort_is_refused_outside_best_effort():
+    groups, _, router, controller, _ = build(SurrogateBackend(seed=6))  # overload=serve
+    assert asyncio.run(controller.force_full_effort()) is False
+    assert not router.full_effort
